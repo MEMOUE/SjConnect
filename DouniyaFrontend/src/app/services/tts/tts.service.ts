@@ -30,7 +30,7 @@ export class TtsService {
     if (enCache) return of(enCache);
 
     return this.http.post<TtsResponse>(this.apiUrl, { text, lang }).pipe(
-      map(r => `data:audio/mp3;base64,${r.audioContent}`),
+      map(r => `data:audio/mpeg;base64,${r.audioContent}`),
       tap(url => {
         if (this.cache.size >= 50) this.cache.delete(this.cache.keys().next().value as string);
         this.cache.set(cle, url);

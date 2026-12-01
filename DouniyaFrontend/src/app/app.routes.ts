@@ -14,7 +14,8 @@ import { AnaleticKpi } from './entreprise/analetic-kpi/analetic-kpi';
 import { Parametres } from './entreprise/parametres/parametres';
 import { Reseau } from './entreprise/reseau/reseau';
 import { ProjetB2b } from './entreprise/projet-b2b/projet-b2b';
-import { EntrepriseGuard, EntrepriseEmployeGuard, ParticulierGuard } from './guard/auth-guard';
+import { AuthGuard, EntrepriseGuard, EntrepriseEmployeGuard, ParticulierGuard } from './guard/auth-guard';
+import { RejoindreAppel } from './shared/rejoindre-appel/rejoindre-appel';
 import {Chat} from './entreprise/chat/chat';
 import { VerifyEmail } from './auth/verify-email/verify-email';
 import { ForgotPassword } from './auth/forgot-password/forgot-password';
@@ -37,6 +38,10 @@ export const routes: Routes = [
   { path: 'reset-password', component: ResetPassword },
   { path: 'accept-invitation', component: AcceptInvitation },
   { path: 'politique-confidentialite', component: PolitiqueConfidentialite },
+
+  // Lien d'appel partagé : ouvre l'appel DANS l'application (réglages de langue propres à chacun).
+  // Connexion requise : la traduction et la voix passent par l'API.
+  { path: 'rejoindre/:room', component: RejoindreAppel, canActivate: [AuthGuard], data: { hideFooter: true } },
 
   // Routes entreprise (protégées)
   {

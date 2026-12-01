@@ -47,7 +47,7 @@ const CLE_LANGUE_PARLEE = 'sjc.call.langueParlee';
 const CLE_LANGUE_SOUS_TITRES = 'sjc.call.langueSousTitres';
 const DUREE_AFFICHAGE_SOUS_TITRE_MS = 8000;
 const MAX_SOUS_TITRES = 3;
-const CLE_LECTURE_VOCALE = 'sjc.call.lectureVocale';
+const CLE_LANGUE_ECOUTE = 'sjc.call.langueEcoute';
 const MAX_PHRASES_LUES_EN_ATTENTE = 3;
 /** WAV silencieux : sert à débloquer la lecture audio au clic de l'utilisateur. */
 const SILENCE_WAV = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=';
@@ -95,16 +95,20 @@ export class CallService {
   langueParlee = signal(langueValide(lireLangue(CLE_LANGUE_PARLEE)) ?? langueParDefaut());
   /** Langue dans laquelle ce participant lit les sous-titres, quelle que soit la langue de l'orateur. */
   langueSousTitres = signal(langueValide(lireLangue(CLE_LANGUE_SOUS_TITRES)) ?? this.langueParlee());
+  /** Langue dans laquelle ce participant ENTEND les autres (voix de synthèse), indépendante des sous-titres. */
+  langueEcoute = signal(langueValide(lireLangue(CLE_LANGUE_ECOUTE)) ?? this.langueParlee());
   sousTitres = signal<SousTitre[]>([]);
   transcriptionEnCours = signal(false);
   /** Lecture à voix haute des sous-titres traduits (Google Text-to-Speech, voix du navigateur en secours). */
   readonly lectureVocaleDisponible = typeof Audio !== 'undefined';
-  lectureVocaleActive = signal(this.lectureVocaleDisponible && lireLangue(CLE_LECTURE_VOCALE) === '1');
+  lectureVocaleActive = signal(false);
   private lecteur = typeof Audio !== 'undefined' ? new Audio() : (null as unknown as HTMLAudioElement);
   private fileLecture: { texte: string; codeLangue: string; audio: Promise<string | null> }[] = [];
   private lectureEnCours = false;
   /** Incrémenté à chaque arrêt : invalide les lectures/synthèses en vol. */
   private generationLecture = 0;
+  /** Un seul message d'échec de la voix par appel, pour ne pas répéter la même alerte à chaque phrase. */
+  private echecVoixSignale = false;
   /** Identifiant Jitsi du participant local : on ne relit pas sa propre voix. */
   private idLocal: string | null = null;
   private sousTitresTimers = new Map<string, any>();
@@ -176,6 +180,10 @@ export class CallService {
     this.partageEcran.set(false);
     this.sousTitresActifs.set(false);
     this.viderSousTitres();
+    // La lecture vocale se réactive à chaque appel, par un clic (autorisation audio du navigateur).
+    this.lectureVocaleActive.set(false);
+    this.arreterLecture();
+    this.echecVoixSignale = false;
     this.transcriptionEnCours.set(false);
     this.participantsCount.set(1);
     this.showInvitePanel.set(false);
@@ -284,7 +292,7 @@ export class CallService {
         if (this.jitsiJoinTimeoutId) { clearTimeout(this.jitsiJoinTimeoutId); this.jitsiJoinTimeoutId = null; }
         if (!dejaConnecte) this.onJoinedFn?.();
         // Reconnexion après un changement de langue parlée : on redemande le transcriber.
-        if (this.sousTitresActifs()) this.appliquerSousTitres();
+        if (this.transcriptionVoulue()) this.appliquerSousTitres();
       });
       // L'assistant de transcription (Jigasi) rejoint l'appel comme un participant : on ne le compte pas.
       this.jitsiApi.addEventListener('participantJoined', (e: any) => {
@@ -329,6 +337,8 @@ export class CallService {
     if (!this.active()) return;
     this.detruireJitsiApi();
     this.viderSousTitres();
+    this.lectureVocaleActive.set(false);
+    this.arreterLecture();
     const onEnded = this.onEndedFn;
     this.active.set(false);
     this.minimized.set(false);
@@ -365,12 +375,11 @@ export class CallService {
     if (this.jitsiApi) this.jitsiApi.executeCommand('toggleShareScreen');
   }
 
-  /** Active/désactive les sous-titres : le premier participant qui les demande démarre le transcriber Jigasi. */
+  /** Affiche/masque les sous-titres. La transcription tourne tant que les sous-titres OU la lecture vocale sont actifs. */
   toggleSousTitres(): void {
     if (!this.jitsiApi) return;
     this.sousTitresActifs.update(v => !v);
     if (!this.sousTitresActifs()) this.viderSousTitres();
-    else this.debloquerAudio();
     this.appliquerSousTitres();
   }
 
@@ -381,7 +390,14 @@ export class CallService {
     // Choisir une langue ne démarre pas la transcription : sinon l'assistant de
     // transcription (Jigasi) serait invité dans l'appel à chaque changement de langue.
     // Le bouton « Sous-titres » reste le seul déclencheur.
-    if (this.sousTitresActifs()) this.debloquerAudio();
+  }
+
+  /** Langue dans laquelle on veut ENTENDRE les autres participants (modifiable à tout moment, sans reconnexion). */
+  changerLangueEcoute(code: string): void {
+    this.langueEcoute.set(code);
+    ecrireLangue(CLE_LANGUE_ECOUTE, code);
+    this.arreterLecture();
+    this.debloquerAudio();
   }
 
   /**
@@ -410,9 +426,14 @@ export class CallService {
    * Demande (ou arrête) le transcriber sans l'affichage natif de Jitsi : les
    * sous-titres sont rendus par CallOverlay, traduits dans la langue de chacun.
    */
+  /** Le transcriber n'est nécessaire que si on affiche des sous-titres ou si on écoute la traduction vocale. */
+  private transcriptionVoulue(): boolean {
+    return this.sousTitresActifs() || this.lectureVocaleActive();
+  }
+
   private appliquerSousTitres(): void {
     if (!this.jitsiApi) return;
-    this.jitsiApi.executeCommand('setSubtitles', this.sousTitresActifs(), false, null);
+    this.jitsiApi.executeCommand('setSubtitles', this.transcriptionVoulue(), false, null);
   }
 
   /**
@@ -421,7 +442,7 @@ export class CallService {
    * du lecteur ; les phrases finales sont traduites via LibreTranslate.
    */
   private recevoirTranscription(chunk: any): void {
-    if (!this.sousTitresActifs() || !chunk?.messageID) return;
+    if (!this.transcriptionVoulue() || !chunk?.messageID) return;
     const estFinal = chunk.final !== undefined;
     const texte: string = (estFinal ? chunk.final : `${chunk.stable ?? ''}${chunk.unstable ?? ''}`).trim();
     if (!texte) return;
@@ -429,8 +450,24 @@ export class CallService {
     const id = String(chunk.messageID);
     const nom = chunk.participant?.name || 'Participant';
     const estMoi = !!chunk.participant?.id && chunk.participant.id === this.idLocal;
-    const cible = this.langueSousTitres();
     const source = String(chunk.language ?? '').split(/[-_]/)[0].toLowerCase();
+
+    // Écoute vocale : seules les phrases finales des AUTRES sont traduites puis lues,
+    // dans la langue d'écoute choisie (indépendante de la langue des sous-titres).
+    if (estFinal && !estMoi && this.lectureVocaleActive()) {
+      const langueVoix = this.langueEcoute();
+      if (source !== langueVoix) {
+        this.translationService.translate(texte, langueVoix).subscribe(traduit => {
+          // Traduction indisponible : le service renvoie le texte tel quel, inutile de le lire dans la mauvaise langue.
+          if (traduit.trim() === texte && source) return;
+          if (!this.lectureVocaleActive() || this.langueEcoute() !== langueVoix) return;
+          this.lireAVoixHaute(traduit, langueVoix);
+        });
+      }
+    }
+
+    if (!this.sousTitresActifs()) return;
+    const cible = this.langueSousTitres();
 
     if (source === cible) {
       this.afficherSousTitre({ id, nom, texte }, estFinal);
@@ -457,23 +494,16 @@ export class CallService {
       if (this.versionsSousTitres.get(id) !== version) return;
       if (estFinal) this.versionsSousTitres.delete(id);
       this.afficherSousTitre({ id, nom, texte: traduit }, estFinal);
-      // Seules les phrases traduites sont lues : dans la langue du lecteur, on
-      // entend déjà l'orateur, la lecture ferait doublon.
-      if (estFinal && !estMoi) this.lireAVoixHaute(traduit, cible);
     });
   }
 
-  /** Active/désactive la lecture à voix haute des sous-titres traduits (Google Text-to-Speech). */
+  /** Active/désactive l'écoute traduite : démarre ou arrête la transcription au besoin. */
   toggleLectureVocale(): void {
-    if (!this.lectureVocaleDisponible) return;
+    if (!this.lectureVocaleDisponible || !this.jitsiApi) return;
     const actif = !this.lectureVocaleActive();
     this.lectureVocaleActive.set(actif);
-    ecrireLangue(CLE_LECTURE_VOCALE, actif ? '1' : '0');
-    if (actif) {
-      this.debloquerAudio();
-    } else {
-      this.arreterLecture();
-    }
+    if (actif) this.debloquerAudio(); else this.arreterLecture();
+    this.appliquerSousTitres();
   }
 
   /**
@@ -493,7 +523,10 @@ export class CallService {
     // File d'attente bornée : en cas de retard, on sacrifie les phrases les plus anciennes.
     while (this.fileLecture.length >= MAX_PHRASES_LUES_EN_ATTENTE) this.fileLecture.shift();
     // La synthèse démarre dès l'arrivée de la phrase (pendant que la précédente est lue).
-    const audio = firstValueFrom(this.ttsService.synthesize(texte, codeLangue)).catch(() => null);
+    const audio = firstValueFrom(this.ttsService.synthesize(texte, codeLangue)).catch(err => {
+      this.signalerEchecVoix(err?.status);
+      return null;
+    });
     this.fileLecture.push({ texte, codeLangue, audio });
     this.lireSuivante();
   }
@@ -520,11 +553,27 @@ export class CallService {
       let secours = false;
       const basculer = () => { if (!secours) { secours = true; this.lireAvecVoixNavigateur(phrase, finie); } };
       this.lecteur.onerror = basculer;
-      this.lecteur.play().catch(basculer);
+      this.lecteur.play().catch(err => {
+        if (err?.name === 'NotAllowedError') this.signalerEchecVoix('son-bloque');
+        basculer();
+      });
     } else {
       // Google indisponible (clé absente, quota, réseau) : voix intégrée au navigateur.
       this.lireAvecVoixNavigateur(phrase, finie);
     }
+  }
+
+  /** Rend l'échec visible (sinon la voix est simplement muette) et rappelle la cause probable. */
+  private signalerEchecVoix(statut: number | string | undefined): void {
+    console.warn('[Écoute traduite] échec de la voix, statut :', statut);
+    if (this.echecVoixSignale) return;
+    this.echecVoixSignale = true;
+    const detail = statut === 503 ? 'La clé Google Text-to-Speech est absente sur le serveur (GOOGLE_TTS_API_KEY).'
+      : statut === 502 ? 'Google a refusé la synthèse vocale (clé, API Text-to-Speech ou facturation).'
+      : statut === 401 || statut === 403 ? 'Session expirée : reconnectez-vous.'
+      : statut === 'son-bloque' ? 'Le navigateur bloque le son : cliquez de nouveau sur « Écoute traduite ».'
+      : 'Le service de voix ne répond pas (code ' + (statut ?? 'réseau') + ').';
+    this.messageService.add({ severity: 'warn', summary: 'Écoute traduite', detail, life: 8000 });
   }
 
   private lireAvecVoixNavigateur(phrase: { texte: string; codeLangue: string }, finie: () => void): void {
@@ -566,7 +615,6 @@ export class CallService {
   private viderSousTitres(): void {
     this.sousTitresTimers.forEach(t => clearTimeout(t));
     this.sousTitresTimers.clear();
-    this.arreterLecture();
     this.dernierePartielle.clear();
     this.versionsSousTitres.clear();
     this.sousTitres.set([]);
@@ -586,7 +634,9 @@ export class CallService {
   }
 
   getCallLink(): string {
-    return this.roomName ? `https://${environment.jitsiDomain}/${this.roomName}` : '';
+    // Lien vers l'application (et non vers Jitsi) : chaque invité retrouve ainsi ses propres
+    // réglages de langue (je parle / j'écoute en / sous-titres en).
+    return this.roomName ? `${window.location.origin}/rejoindre/${encodeURIComponent(this.roomName)}` : '';
   }
 
   copierLien(): void {

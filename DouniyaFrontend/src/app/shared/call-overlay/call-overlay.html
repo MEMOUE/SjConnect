@@ -168,24 +168,35 @@
       <span class="text-gray-400 text-xs">Sous-titres</span>
     </button>
 
-    <!-- Lecture vocale : les phrases traduites sont lues à voix haute dans la langue des sous-titres -->
+    <!-- Écoute traduite : les autres participants sont traduits puis lus à voix haute dans la langue d'écoute -->
     <button *ngIf="callService.lectureVocaleDisponible" (click)="callService.toggleLectureVocale()"
-            [disabled]="!callService.sousTitresActifs()"
-            title="Lire à voix haute les sous-titres traduits (nécessite les sous-titres actifs)"
+            [disabled]="!callService.jitsiPret()"
+            title="Entendre les autres participants traduits dans votre langue d'écoute"
             class="flex flex-col items-center gap-1 disabled:opacity-50">
       <div class="w-12 h-12 rounded-full flex items-center justify-center transition-all duration-200"
            [ngClass]="callService.lectureVocaleActive() ? 'bg-blue-600 hover:bg-blue-700' : 'bg-white/10 hover:bg-white/20'">
         <i class="pi text-white text-lg" [ngClass]="callService.lectureVocaleActive() ? 'pi-volume-up' : 'pi-volume-off'"></i>
       </div>
-      <span class="text-gray-400 text-xs">Lecture vocale</span>
+      <span class="text-gray-400 text-xs">Écoute traduite</span>
     </button>
+
+    <!-- Langue d'écoute : propre à chaque participant, modifiable à tout moment -->
+    <div *ngIf="callService.lectureVocaleDisponible" class="flex flex-col items-center gap-1">
+      <select [ngModel]="callService.langueEcoute()"
+              (ngModelChange)="callService.changerLangueEcoute($event)"
+              title="Langue dans laquelle vous entendez les autres participants"
+              class="h-12 max-w-[6.5rem] sm:max-w-none bg-gray-800 hover:bg-gray-700 border border-white/10 rounded-full px-2 sm:px-3 text-white text-xs outline-none">
+        <option *ngFor="let l of callService.languesAppel" [value]="l.code">{{ l.label }}</option>
+      </select>
+      <span class="text-gray-400 text-xs">J'écoute en</span>
+    </div>
 
     <!-- Langue parlée : sert à reconnaître la voix de ce participant (reconnexion rapide si modifiée) -->
     <div class="flex flex-col items-center gap-1">
       <select [ngModel]="callService.langueParlee()"
               (ngModelChange)="callService.changerLangueParlee($event)"
               [disabled]="!callService.jitsiPret()"
-              title="Langue dans laquelle vous parlez (l'appel se reconnecte quelques secondes)"
+              title="Langue dans laquelle vous parlez : sert à la transcription de votre voix (l'appel se reconnecte quelques secondes)"
               class="h-12 max-w-[6.5rem] sm:max-w-none bg-gray-800 hover:bg-gray-700 border border-white/10 rounded-full px-2 sm:px-3 text-white text-xs outline-none disabled:opacity-50">
         <option *ngFor="let l of callService.languesAppel" [value]="l.code">{{ l.label }}</option>
       </select>

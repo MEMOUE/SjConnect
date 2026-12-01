@@ -1354,6 +1354,14 @@ export class Chat implements OnInit, OnDestroy, AfterViewChecked {
     return this.sanitizer.bypassSecurityTrustHtml(linked);
   }
 
+  /** Ouvre explicitement les liens des messages dans un nouvel onglet (ne dépend pas du comportement natif du <a>). */
+  onMessagesClick(event: MouseEvent): void {
+    const lien = (event.target as HTMLElement | null)?.closest?.('a.chat-link') as HTMLAnchorElement | null;
+    if (!lien?.href) return;
+    event.preventDefault();
+    window.open(lien.href, '_blank', 'noopener,noreferrer');
+  }
+
   isTranslating(messageId: number): boolean {
     return this.translatingMessages.has(messageId);
   }

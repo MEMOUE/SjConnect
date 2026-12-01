@@ -323,7 +323,7 @@
       <!-- Zone des messages -->
       <div #messageContainer
            class="flex-1 overflow-y-auto px-3 sm:px-5 py-4 space-y-3 chat-messages-bg"
-           (click)="showEmojiPicker = false; showLanguageSelector = false; contextMenuVisible = false">
+           (click)="onMessagesClick($event); showEmojiPicker = false; showLanguageSelector = false; contextMenuVisible = false">
 
         <!-- Messages -->
         <ng-container *ngFor="let message of messages; trackBy: trackMessage">

@@ -1,7 +1,7 @@
 import { Component } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormBuilder, FormGroup, Validators, ReactiveFormsModule } from '@angular/forms';
-import { Router, RouterLink } from '@angular/router';
+import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { InputText } from 'primeng/inputtext';
 import { Password } from 'primeng/password';
 import { Checkbox } from 'primeng/checkbox';
@@ -33,6 +33,7 @@ export class Login {
   constructor(
     private fb: FormBuilder,
     private router: Router,
+    private route: ActivatedRoute,
     private authService: AuthService,
     private messageService: MessageService
   ) {
@@ -65,7 +66,11 @@ export class Login {
           });
 
           setTimeout(() => {
-            if (response.user.role === 'ENTREPRISE') {
+            // Retour vers la page demandée avant la connexion (ex. lien d'appel partagé)
+            const retour = this.route.snapshot.queryParamMap.get('returnUrl');
+            if (retour && retour.startsWith('/') && !retour.startsWith('//')) {
+              this.router.navigateByUrl(retour);
+            } else if (response.user.role === 'ENTREPRISE') {
               this.router.navigate(['/dashboard-entreprise']);
             } else if (response.user.role === 'PARTICULIER') {
               this.router.navigate(['/particulier/dashboard']);

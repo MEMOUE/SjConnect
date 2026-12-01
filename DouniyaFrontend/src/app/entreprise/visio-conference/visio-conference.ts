@@ -158,7 +158,7 @@ export class VisioConference implements OnInit {
 
   // ── Lien partage ───────────────────────────────────────────────────────
   getLienPartage(meeting: Meeting): string {
-    return `https://${environment.jitsiDomain}/DouniyaConnect-${meeting.roomName}`;
+    return `${window.location.origin}/rejoindre/${encodeURIComponent('DouniyaConnect-' + meeting.roomName)}`;
   }
 
   copierLien(meeting: Meeting): void {
@@ -178,6 +178,12 @@ export class VisioConference implements OnInit {
   }
 
   private extraireRoomName(lien: string): string {
+    // Lien de l'application : <domaine>/rejoindre/<salle>
+    const marqueur = '/rejoindre/';
+    if (lien.includes(marqueur)) {
+      const salle = decodeURIComponent(lien.split(marqueur)[1]?.split(/[?#]/)[0] ?? '');
+      return salle.replace('DouniyaConnect-', '');
+    }
     if (lien.includes(`${environment.jitsiDomain}/`))
       return lien.split(`${environment.jitsiDomain}/`)[1]?.replace('DouniyaConnect-', '') ?? '';
     return lien;
