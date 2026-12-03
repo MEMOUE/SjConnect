@@ -197,6 +197,13 @@ services:
       - jitsi-prosody-config:/config
     env_file:
       - jitsi.env
+    environment:
+      # Relais TURN (service coturn ci-dessous) : prosody remet aux navigateurs des
+      # identifiants temporaires pour passer par TCP quand l'UDP 10000 est bloqué.
+      TURN_CREDENTIALS: ${TURN_SECRET:?TURN_SECRET manquant dans .env}
+      TURN_HOST: meet.duniyaconnect.com
+      TURN_PORT: "3478"
+      TURN_TRANSPORT: tcp
     networks:
       jitsi-net:
         aliases:
@@ -252,6 +259,38 @@ services:
       - "traefik.http.routers.jitsiweb.entrypoints=websecure"
       - "traefik.http.routers.jitsiweb.tls.certresolver=le"
       - "traefik.http.services.jitsiweb.loadbalancer.server.port=80"
+
+  # ==========================================
+  # COTURN (relais TURN pour la visio)
+  # ==========================================
+  # Sans relais, la vidéo ne passe que par UDP 10000 : sur un réseau qui bloque l'UDP
+  # (entreprise, Wi-Fi public, certains opérateurs mobiles), la connexion échoue en boucle
+  # (« Malheureusement, un problème est survenu »). Le relais passe par TCP 3478.
+  # Réseau hôte : coturn doit voir l'IP publique et sa plage de ports relais.
+  # Ports à ouvrir sur le VPS : 3478/tcp, 3478/udp, 49160-49200/udp.
+  coturn:
+    image: coturn/coturn:4.6.2
+    container_name: duniya-coturn
+    restart: unless-stopped
+    network_mode: host
+    command:
+      - -n
+      - --log-file=stdout
+      - --listening-port=3478
+      - --fingerprint
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_SECRET:?TURN_SECRET manquant dans .env}
+      - --realm=meet.duniyaconnect.com
+      - --external-ip=${TURN_EXTERNAL_IP:?TURN_EXTERNAL_IP manquant dans .env}
+      - --min-port=49160
+      - --max-port=49200
+      - --no-tls
+      - --no-dtls
+      - --no-cli
+      - --no-multicast-peers
+      - --no-loopback-peers
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255
 
   # ==========================================
   # JIGASI TRANSCRIBER (Sous-titres traduits en direct)

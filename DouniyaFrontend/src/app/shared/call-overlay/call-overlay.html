@@ -191,6 +191,12 @@
       <span class="text-gray-400 text-xs">J'écoute en</span>
     </div>
 
+    <!-- État de l'écoute traduite : indique à quelle étape la chaîne s'arrête -->
+    <p *ngIf="callService.lectureVocaleActive() && callService.etatVoix()"
+       class="basis-full text-center text-[11px] text-gray-400 order-last">
+      <i class="pi pi-volume-up text-[10px] mr-1"></i>{{ callService.etatVoix() }}
+    </p>
+
     <!-- Langue parlée : sert à reconnaître la voix de ce participant (reconnexion rapide si modifiée) -->
     <div class="flex flex-col items-center gap-1">
       <select [ngModel]="callService.langueParlee()"

@@ -109,6 +109,8 @@ export class CallService {
   private generationLecture = 0;
   /** Un seul message d'échec de la voix par appel, pour ne pas répéter la même alerte à chaque phrase. */
   private echecVoixSignale = false;
+  /** Dernière étape de l'écoute traduite, affichée sous les réglages : montre où la chaîne s'arrête. */
+  etatVoix = signal('');
   /** Identifiant Jitsi du participant local : on ne relit pas sa propre voix. */
   private idLocal: string | null = null;
   private sousTitresTimers = new Map<string, any>();
@@ -456,14 +458,18 @@ export class CallService {
     // dans la langue d'écoute choisie (indépendante de la langue des sous-titres).
     if (estFinal && !estMoi && this.lectureVocaleActive()) {
       const langueVoix = this.langueEcoute();
-      if (source !== langueVoix) {
-        this.translationService.translate(texte, langueVoix).subscribe(traduit => {
-          // Traduction indisponible : le service renvoie le texte tel quel, inutile de le lire dans la mauvaise langue.
-          if (traduit.trim() === texte && source) return;
-          if (!this.lectureVocaleActive() || this.langueEcoute() !== langueVoix) return;
-          this.lireAVoixHaute(traduit, langueVoix);
-        });
-      }
+      // La langue annoncée par le transcriber n'est pas fiable (elle peut refléter son réglage
+      // et non la langue réellement parlée) : on laisse le serveur de traduction en juger.
+      this.etatVoix.set(`Phrase reçue de ${nom}, traduction…`);
+      this.translationService.translate(texte, langueVoix).subscribe(traduit => {
+        if (!this.lectureVocaleActive() || this.langueEcoute() !== langueVoix) return;
+        // Texte inchangé : déjà dans la langue d'écoute (ou traduction indisponible), rien à lire.
+        if (traduit.trim() === texte) {
+          this.etatVoix.set(`Phrase de ${nom} déjà dans votre langue d'écoute (ou traduction indisponible) : non lue.`);
+          return;
+        }
+        this.lireAVoixHaute(traduit, langueVoix);
+      });
     }
 
     if (!this.sousTitresActifs()) return;
@@ -503,6 +509,7 @@ export class CallService {
     const actif = !this.lectureVocaleActive();
     this.lectureVocaleActive.set(actif);
     if (actif) this.debloquerAudio(); else this.arreterLecture();
+    this.etatVoix.set(actif ? 'En attente qu\'un autre participant parle…' : '');
     this.appliquerSousTitres();
   }
 
@@ -523,6 +530,7 @@ export class CallService {
     // File d'attente bornée : en cas de retard, on sacrifie les phrases les plus anciennes.
     while (this.fileLecture.length >= MAX_PHRASES_LUES_EN_ATTENTE) this.fileLecture.shift();
     // La synthèse démarre dès l'arrivée de la phrase (pendant que la précédente est lue).
+    this.etatVoix.set('Synthèse de la voix…');
     const audio = firstValueFrom(this.ttsService.synthesize(texte, codeLangue)).catch(err => {
       this.signalerEchecVoix(err?.status);
       return null;
@@ -550,6 +558,7 @@ export class CallService {
     if (url) {
       this.lecteur.src = url;
       this.lecteur.onended = finie;
+      this.etatVoix.set('Lecture (voix Google)');
       let secours = false;
       const basculer = () => { if (!secours) { secours = true; this.lireAvecVoixNavigateur(phrase, finie); } };
       this.lecteur.onerror = basculer;
@@ -559,6 +568,7 @@ export class CallService {
       });
     } else {
       // Google indisponible (clé absente, quota, réseau) : voix intégrée au navigateur.
+      this.etatVoix.set('Voix Google indisponible : voix du navigateur');
       this.lireAvecVoixNavigateur(phrase, finie);
     }
   }
@@ -566,6 +576,7 @@ export class CallService {
   /** Rend l'échec visible (sinon la voix est simplement muette) et rappelle la cause probable. */
   private signalerEchecVoix(statut: number | string | undefined): void {
     console.warn('[Écoute traduite] échec de la voix, statut :', statut);
+    this.etatVoix.set('Échec de la voix (code ' + (statut ?? 'réseau') + ')');
     if (this.echecVoixSignale) return;
     this.echecVoixSignale = true;
     const detail = statut === 503 ? 'La clé Google Text-to-Speech est absente sur le serveur (GOOGLE_TTS_API_KEY).'
