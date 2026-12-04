@@ -204,6 +204,10 @@ services:
       TURN_HOST: meet.duniyaconnect.com
       TURN_PORT: "3478"
       TURN_TRANSPORT: tcp
+      # Tout participant devient modérateur : sinon seul le premier arrivé peut démarrer
+      # la transcription, et l'« Écoute traduite » des invités ne fait jamais rien.
+      # (Contrepartie : chacun peut aussi couper le micro des autres ou les exclure.)
+      XMPP_MUC_MODULES: muc_allowners
     networks:
       jitsi-net:
         aliases:

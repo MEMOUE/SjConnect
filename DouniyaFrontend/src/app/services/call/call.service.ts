@@ -290,7 +290,15 @@ export class CallService {
         this.dejaRejoint = true;
         this.jitsiPret.set(true);
         this.jitsiErreur.set(null);
-        this.participantsCount.set(1);
+        this.majParticipants();
+        // L'état réel du micro/caméra (micro refusé par le navigateur, coupé à l'entrée…) :
+        // sans ça, le bouton affichait « Micro » actif alors que les autres ne vous entendaient pas.
+        Promise.all([this.jitsiApi.isAudioMuted(), this.jitsiApi.isVideoMuted()])
+          .then(([micCoupe, cameraCoupee]: boolean[]) => {
+            this.microActif.set(!micCoupe);
+            this.cameraActive.set(!cameraCoupee);
+          })
+          .catch(() => { /* état conservé */ });
         if (this.jitsiJoinTimeoutId) { clearTimeout(this.jitsiJoinTimeoutId); this.jitsiJoinTimeoutId = null; }
         if (!dejaConnecte) this.onJoinedFn?.();
         // Reconnexion après un changement de langue parlée : on redemande le transcriber.
@@ -298,12 +306,12 @@ export class CallService {
       });
       // L'assistant de transcription (Jigasi) rejoint l'appel comme un participant : on ne le compte pas.
       this.jitsiApi.addEventListener('participantJoined', (e: any) => {
-        if (this.estAssistantTranscription(e?.displayName)) { if (e?.id) this.assistants.add(e.id); return; }
-        this.participantsCount.update(n => n + 1);
+        if (this.estAssistantTranscription(e?.displayName) && e?.id) this.assistants.add(e.id);
+        this.majParticipants();
       });
       this.jitsiApi.addEventListener('participantLeft', (e: any) => {
-        if (e?.id && this.assistants.delete(e.id)) return;
-        this.participantsCount.update(n => Math.max(0, n - 1));
+        if (e?.id) this.assistants.delete(e.id);
+        this.majParticipants();
       });
       this.jitsiApi.addEventListener('audioMuteStatusChanged', (e: any) => this.microActif.set(!e.muted));
       this.jitsiApi.addEventListener('videoMuteStatusChanged', (e: any) => this.cameraActive.set(!e.muted));
@@ -314,11 +322,16 @@ export class CallService {
       this.jitsiApi.addEventListener('connectionFailed', () => {
         this.jitsiErreur.set('La connexion à l\'appel a échoué. Réessayez.');
       });
-      this.jitsiApi.addEventListener('errorOccurred', () => {
+      this.jitsiApi.addEventListener('errorOccurred', (e: any) => {
+        if (e?.error?.name === 'conference.iceFailed') {
+          this.signalerConnexionPerdue();
+          return;
+        }
         this.jitsiErreur.set('Une erreur est survenue lors de la connexion à l\'appel.');
       });
       this.jitsiApi.addEventListener('videoConferenceLeft', () => {
-        if (!this.jitsiPret()) this.jitsiErreur.set('La connexion à l\'appel a été interrompue.');
+        if (!this.jitsiPret()) { this.jitsiErreur.set('La connexion à l\'appel a été interrompue.'); return; }
+        this.signalerConnexionPerdue();
       });
     } catch {
       this.jitsiErreur.set('Erreur lors du lancement de l\'appel');
@@ -414,6 +427,23 @@ export class CallService {
       this.jitsiScriptAttentAttempts = 0;
       this.initialiserJitsi();
     }
+  }
+
+  /** Nombre de vraies personnes dans l'appel (l'assistant de transcription n'est pas compté). */
+  private majParticipants(): void {
+    const total = Number(this.jitsiApi?.getNumberOfParticipants?.() ?? 1) || 1;
+    this.participantsCount.set(Math.max(1, total - this.assistants.size));
+  }
+
+  /**
+   * Connexion audio/vidéo perdue (réseau) : Jitsi se reconnecte seul, mais pendant ce temps
+   * les autres ne vous entendent plus. On l'affiche clairement au lieu de laisser croire que
+   * le micro fonctionne ; « videoConferenceJoined » efface le message à la reconnexion.
+   */
+  private signalerConnexionPerdue(): void {
+    this.jitsiPret.set(false);
+    this.microActif.set(false);
+    this.jitsiErreur.set('Connexion perdue : les autres participants ne vous entendent plus. Reconnexion automatique en cours… Si elle échoue, vérifiez votre réseau puis cliquez sur Réessayer.');
   }
 
   private estAssistantTranscription(nom?: string): boolean {
