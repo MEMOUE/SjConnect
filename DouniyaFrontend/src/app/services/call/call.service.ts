@@ -53,7 +53,10 @@ const CLE_LANGUE_SOUS_TITRES = 'sjc.call.langueSousTitres';
 const DUREE_AFFICHAGE_SOUS_TITRE_MS = 8000;
 const MAX_SOUS_TITRES = 3;
 const CLE_LANGUE_ECOUTE = 'sjc.call.langueEcoute';
-const MAX_PHRASES_LUES_EN_ATTENTE = 3;
+const MAX_PHRASES_LUES_EN_ATTENTE = 8;
+/** Une proposition plus courte est gardée pour être lue avec la suite (évite des bribes mal traduites). */
+const MIN_CARACTERES_PROPOSITION = 20;
+const MAX_CARACTERES_SANS_PONCTUATION = 90;
 /** Limite du backend /api/tts : au-delà, le texte est découpé par phrases. */
 const MAX_CARACTERES_VOIX = 450;
 /** Une phrase dont la lecture dépasse ce délai est abandonnée pour ne pas bloquer la file. */
@@ -147,6 +150,8 @@ export class CallService {
   private fileLecture: { prete: Promise<PhrasePreparee | null> }[] = [];
   /** Phrases déjà prises en charge (évite une double lecture si le transcriber renvoie la même). */
   private phrasesVues = new Set<string>();
+  /** Nombre de caractères déjà lus pour chaque phrase en cours (lecture au fil de la phrase). */
+  private dejaLu = new Map<string, number>();
   private veilleTranscription: any = null;
   private lectureEnCours = false;
   /** Incrémenté à chaque arrêt : invalide les lectures/synthèses en vol. */
@@ -241,6 +246,7 @@ export class CallService {
     this.arreterLecture();
     this.echecVoixSignale = false;
     this.phrasesVues.clear();
+    this.dejaLu.clear();
     this.transcriptionEnCours.set(false);
     this.participantsCount.set(1);
     this.showInvitePanel.set(false);
@@ -596,7 +602,8 @@ export class CallService {
     if (!this.transcriptionVoulue() || !chunk?.messageID) return;
     const estFinal = chunk.final !== undefined;
     const texte: string = (estFinal ? chunk.final : `${chunk.stable ?? ''}${chunk.unstable ?? ''}`).trim();
-    if (!texte) return;
+    if (!texte && !estFinal) return;
+    if (!texte) { this.dejaLu.delete(String(chunk.messageID)); return; }
 
     const id = String(chunk.messageID);
     const nom = chunk.participant?.name || 'Participant';
@@ -605,10 +612,29 @@ export class CallService {
 
     // Écoute vocale : seules les phrases finales des AUTRES sont traduites puis lues, dans la
     // langue d'écoute choisie par ce participant, quelle que soit la langue de l'orateur.
-    if (estFinal && !estMoi && this.lectureVocaleActive() && !this.phrasesVues.has(id)) {
-      this.phrasesVues.add(id);
-      if (this.phrasesVues.size > 200) this.phrasesVues.delete(this.phrasesVues.values().next().value as string);
-      this.mettreEnFileLecture(texte, nom);
+    // Pour limiter l'attente, on n'attend pas la fin de la phrase : dès qu'une proposition
+    // (jusqu'à une virgule, un point…) est stabilisée par la reconnaissance, elle est lue.
+    if (!estMoi && this.lectureVocaleActive()) {
+      const deja = this.dejaLu.get(id) ?? 0;
+      const base = estFinal ? texte : String(chunk.stable ?? '').trim();
+      const reste = base.slice(deja);
+      let coupe = 0;
+      if (estFinal) {
+        coupe = reste.length;
+      } else {
+        const m = [...reste.matchAll(/[.!?…;:,،؟。]\s|[.!?…;:,،؟。]$/g)].pop();
+        if (m && m.index! + 1 >= MIN_CARACTERES_PROPOSITION) coupe = m.index! + 1;
+        else if (reste.length > MAX_CARACTERES_SANS_PONCTUATION) coupe = Math.max(reste.lastIndexOf(' '), 0);
+      }
+      const morceau = reste.slice(0, coupe).trim();
+      if (estFinal) this.dejaLu.delete(id); else if (coupe) this.dejaLu.set(id, deja + coupe);
+      if (morceau && !(estFinal && this.phrasesVues.has(id))) {
+        if (estFinal) {
+          this.phrasesVues.add(id);
+          if (this.phrasesVues.size > 200) this.phrasesVues.delete(this.phrasesVues.values().next().value as string);
+        }
+        this.mettreEnFileLecture(morceau, nom);
+      }
     }
 
     if (!this.sousTitresActifs()) return;

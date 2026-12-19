@@ -20,11 +20,11 @@ import { AuthService } from '../../services/auth/auth.service';
         <i class="pi pi-video text-blue-600 text-2xl"></i>
       </div>
       <h1 class="text-xl font-bold text-gray-800">
-        {{ callService.active() ? 'Appel en cours' : 'Vous avez quitté l\'appel' }}
+        {{ callService.active() ? 'Appel en cours' : 'Vous avez quitté l’appel' }}
       </h1>
       <p class="text-gray-500 text-sm max-w-md">
         {{ callService.active()
-            ? 'Choisissez dans la barre d\'appel la langue que vous parlez, celle dans laquelle vous voulez entendre les autres et celle de vos sous-titres.'
+            ? 'Choisissez dans la barre d’appel la langue que vous parlez, celle dans laquelle vous voulez entendre les autres et celle de vos sous-titres.'
             : 'Vous pouvez rejoindre à nouveau la réunion ou retourner à votre espace.' }}
       </p>
       <div *ngIf="!callService.active()" class="flex gap-3">
