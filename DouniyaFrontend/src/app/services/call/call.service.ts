@@ -37,6 +37,11 @@ export const LANGUES_APPEL = [
   { code: 'tr', label: 'Türkçe', bcp47: 'tr-TR' },
 ];
 
+interface PhrasePreparee {
+  codeLangue: string;
+  segments: { texte: string; url: string | null }[];
+}
+
 export interface SousTitre {
   id: string;
   nom: string;
@@ -49,9 +54,44 @@ const DUREE_AFFICHAGE_SOUS_TITRE_MS = 8000;
 const MAX_SOUS_TITRES = 3;
 const CLE_LANGUE_ECOUTE = 'sjc.call.langueEcoute';
 const MAX_PHRASES_LUES_EN_ATTENTE = 3;
+/** Limite du backend /api/tts : au-delà, le texte est découpé par phrases. */
+const MAX_CARACTERES_VOIX = 450;
+/** Une phrase dont la lecture dépasse ce délai est abandonnée pour ne pas bloquer la file. */
+const DELAI_MAX_LECTURE_MS = 30000;
+const DELAI_VEILLE_TRANSCRIPTION_MS = 25000;
+/** Reconnexions automatiques consécutives après une coupure réseau, avant de rendre la main à l'utilisateur. */
+const MAX_TENTATIVES_RECONNEXION = 5;
 /** WAV silencieux : sert à débloquer la lecture audio au clic de l'utilisateur. */
 const SILENCE_WAV = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=';
 const DELAI_TRADUCTION_PROVISOIRE_MS = 700;
+
+/** Découpe un texte en morceaux d'au plus `max` caractères, de préférence à la fin des phrases. */
+function decouperPourVoix(texte: string, max = MAX_CARACTERES_VOIX): string[] {
+  // Sans lookbehind (non pris en charge par les anciens Safari, il casserait tout le script).
+  const phrases = (texte.match(/[^.!?…؟。]+[.!?…؟。]*\s*/g) ?? [texte]).filter(p => p.trim());
+  const morceaux: string[] = [];
+  let courant = '';
+  const pousser = (t: string) => { if (t.trim()) morceaux.push(t.trim()); };
+  for (const phrase of phrases) {
+    if (phrase.length > max) {
+      pousser(courant); courant = '';
+      let reste = phrase;
+      while (reste.length > max) {
+        let coupe = reste.lastIndexOf(' ', max);
+        if (coupe < max / 2) coupe = max;
+        pousser(reste.slice(0, coupe));
+        reste = reste.slice(coupe);
+      }
+      courant = reste;
+    } else if ((courant + ' ' + phrase).trim().length > max) {
+      pousser(courant); courant = phrase;
+    } else {
+      courant = (courant + ' ' + phrase).trim();
+    }
+  }
+  pousser(courant);
+  return morceaux;
+}
 
 function lireLangue(cle: string): string | null {
   try { return localStorage.getItem(cle); } catch { return null; }
@@ -103,7 +143,11 @@ export class CallService {
   readonly lectureVocaleDisponible = typeof Audio !== 'undefined';
   lectureVocaleActive = signal(false);
   private lecteur = typeof Audio !== 'undefined' ? new Audio() : (null as unknown as HTMLAudioElement);
-  private fileLecture: { texte: string; codeLangue: string; audio: Promise<string | null> }[] = [];
+  /** File d'écoute dans l'ordre d'arrivée des phrases : chaque entrée se prépare (traduction + voix) en parallèle. */
+  private fileLecture: { prete: Promise<PhrasePreparee | null> }[] = [];
+  /** Phrases déjà prises en charge (évite une double lecture si le transcriber renvoie la même). */
+  private phrasesVues = new Set<string>();
+  private veilleTranscription: any = null;
   private lectureEnCours = false;
   /** Incrémenté à chaque arrêt : invalide les lectures/synthèses en vol. */
   private generationLecture = 0;
@@ -134,6 +178,13 @@ export class CallService {
   private containerEl: HTMLDivElement | null = null;
   /** Évite de rappeler onJoined lors d'une reconnexion (changement de langue parlée, Réessayer). */
   private dejaRejoint = false;
+  /** Reconnexion automatique après une coupure réseau : tentatives consécutives et minuteur. */
+  private tentativesReconnexion = 0;
+  private minuteurReconnexion: any = null;
+  private enReconnexion = false;
+  /** Dernier état choisi du micro/caméra : conservé pour rejoindre sans changer ce que les autres entendent/voient. */
+  private micCoupeDernier = false;
+  private cameraCoupeeDernier = false;
 
   private onInviteFn: ((email: string) => Observable<unknown>) | null = null;
   private onJoinedFn?: () => void;
@@ -179,6 +230,9 @@ export class CallService {
     this.jitsiScriptAttentAttempts = 0;
     this.microActif.set(true);
     this.cameraActive.set(options.callType === 'video');
+    this.micCoupeDernier = false;
+    this.cameraCoupeeDernier = options.callType !== 'video';
+    this.arreterReconnexion();
     this.partageEcran.set(false);
     this.sousTitresActifs.set(false);
     this.viderSousTitres();
@@ -186,6 +240,7 @@ export class CallService {
     this.lectureVocaleActive.set(false);
     this.arreterLecture();
     this.echecVoixSignale = false;
+    this.phrasesVues.clear();
     this.transcriptionEnCours.set(false);
     this.participantsCount.set(1);
     this.showInvitePanel.set(false);
@@ -196,6 +251,7 @@ export class CallService {
 
   reessayer(): void {
     if (!this.active()) return;
+    this.arreterReconnexion();
     this.jitsiErreur.set(null);
     this.jitsiScriptAttentAttempts = 0;
     if (!this.jitsiLoaded) {
@@ -222,6 +278,11 @@ export class CallService {
     if (this.jitsiJoinTimeoutId) clearTimeout(this.jitsiJoinTimeoutId);
     this.jitsiJoinTimeoutId = setTimeout(() => {
       if (!this.jitsiPret()) {
+        if (this.enReconnexion) {
+          // Reconnexion automatique sans résultat : nouvelle tentative (puis message si on abandonne).
+          this.planifierReconnexion();
+          return;
+        }
         this.jitsiErreur.set('La connexion à l\'appel prend trop de temps. Vérifiez votre réseau ou réessayez.');
       }
     }, 20000);
@@ -248,8 +309,9 @@ export class CallService {
         email: currentUser?.email ?? ''
       },
       configOverwrite: {
-        startWithAudioMuted: false,
-        startWithVideoMuted: this.callType() === 'audio',
+        // Valeurs mémorisées : à la reconnexion, on retrouve l'état micro/caméra d'avant la coupure.
+        startWithAudioMuted: this.micCoupeDernier,
+        startWithVideoMuted: this.cameraCoupeeDernier,
         disableDeepLinking: true,
         enableWelcomePage: false,
         prejoinPageEnabled: false,
@@ -291,6 +353,8 @@ export class CallService {
         this.jitsiPret.set(true);
         this.jitsiErreur.set(null);
         this.majParticipants();
+        this.arreterReconnexion();
+        this.demarrerVeilleTranscription();
         // L'état réel du micro/caméra (micro refusé par le navigateur, coupé à l'entrée…) :
         // sans ça, le bouton affichait « Micro » actif alors que les autres ne vous entendaient pas.
         Promise.all([this.jitsiApi.isAudioMuted(), this.jitsiApi.isVideoMuted()])
@@ -313,8 +377,14 @@ export class CallService {
         if (e?.id) this.assistants.delete(e.id);
         this.majParticipants();
       });
-      this.jitsiApi.addEventListener('audioMuteStatusChanged', (e: any) => this.microActif.set(!e.muted));
-      this.jitsiApi.addEventListener('videoMuteStatusChanged', (e: any) => this.cameraActive.set(!e.muted));
+      this.jitsiApi.addEventListener('audioMuteStatusChanged', (e: any) => {
+        this.microActif.set(!e.muted);
+        this.micCoupeDernier = !!e.muted;
+      });
+      this.jitsiApi.addEventListener('videoMuteStatusChanged', (e: any) => {
+        this.cameraActive.set(!e.muted);
+        this.cameraCoupeeDernier = !!e.muted;
+      });
       this.jitsiApi.addEventListener('screenSharingStatusChanged', (e: any) => this.partageEcran.set(e.on));
       this.jitsiApi.addEventListener('transcribingStatusChanged', (e: any) => this.transcriptionEnCours.set(!!e.on));
       this.jitsiApi.addEventListener('transcriptionChunkReceived', (e: any) => this.recevoirTranscription(e?.data ?? e));
@@ -325,13 +395,19 @@ export class CallService {
       this.jitsiApi.addEventListener('errorOccurred', (e: any) => {
         if (e?.error?.name === 'conference.iceFailed') {
           this.signalerConnexionPerdue();
+          this.planifierReconnexion();
           return;
         }
         this.jitsiErreur.set('Une erreur est survenue lors de la connexion à l\'appel.');
       });
       this.jitsiApi.addEventListener('videoConferenceLeft', () => {
-        if (!this.jitsiPret()) { this.jitsiErreur.set('La connexion à l\'appel a été interrompue.'); return; }
+        if (!this.jitsiPret()) {
+          if (!this.enReconnexion) this.jitsiErreur.set('La connexion à l\'appel a été interrompue.');
+          return;
+        }
+        // Coupure (ou raccrochage depuis Jitsi : « readyToClose » arrive aussitôt et annule la reconnexion).
         this.signalerConnexionPerdue();
+        this.planifierReconnexion();
       });
     } catch {
       this.jitsiErreur.set('Erreur lors du lancement de l\'appel');
@@ -339,7 +415,20 @@ export class CallService {
     }
   }
 
+  /**
+   * Tant que la transcription est voulue (sous-titres ou écoute traduite), on la redemande si
+   * l'assistant n'est plus là (redémarrage du transcriber, reconnexion de l'appel…).
+   * Redemander alors qu'elle tourne déjà est sans effet.
+   */
+  private demarrerVeilleTranscription(): void {
+    if (this.veilleTranscription) clearInterval(this.veilleTranscription);
+    this.veilleTranscription = setInterval(() => {
+      if (this.jitsiApi && this.transcriptionVoulue() && !this.transcriptionEnCours()) this.appliquerSousTitres();
+    }, DELAI_VEILLE_TRANSCRIPTION_MS);
+  }
+
   private detruireJitsiApi(): void {
+    if (this.veilleTranscription) { clearInterval(this.veilleTranscription); this.veilleTranscription = null; }
     if (this.jitsiJoinTimeoutId) { clearTimeout(this.jitsiJoinTimeoutId); this.jitsiJoinTimeoutId = null; }
     if (this.jitsiApi) {
       try { this.jitsiApi.dispose(); } catch { /* ignore */ }
@@ -350,6 +439,7 @@ export class CallService {
 
   endCall(): void {
     if (!this.active()) return;
+    this.arreterReconnexion();
     this.detruireJitsiApi();
     this.viderSousTitres();
     this.lectureVocaleActive.set(false);
@@ -440,6 +530,35 @@ export class CallService {
    * les autres ne vous entendent plus. On l'affiche clairement au lieu de laisser croire que
    * le micro fonctionne ; « videoConferenceJoined » efface le message à la reconnexion.
    */
+  /**
+   * Reconnexion automatique après une coupure : on recrée l'appel nous-mêmes au bout de quelques
+   * secondes (avec attente croissante) au lieu d'attendre le compte à rebours de Jitsi, qui peut
+   * durer près d'une minute. Après MAX_TENTATIVES_RECONNEXION échecs, on rend la main à l'utilisateur.
+   */
+  private planifierReconnexion(): void {
+    if (!this.active() || this.minuteurReconnexion) return;
+    if (this.tentativesReconnexion >= MAX_TENTATIVES_RECONNEXION) {
+      this.enReconnexion = false;
+      this.jitsiErreur.set('Impossible de se reconnecter à l\'appel. Vérifiez votre réseau puis cliquez sur Réessayer.');
+      return;
+    }
+    const delai = Math.min(3000 * 2 ** this.tentativesReconnexion, 20000);
+    this.tentativesReconnexion++;
+    this.enReconnexion = true;
+    this.minuteurReconnexion = setTimeout(() => {
+      this.minuteurReconnexion = null;
+      if (!this.active()) return;
+      this.jitsiScriptAttentAttempts = 0;
+      this.initialiserJitsi();
+    }, delai);
+  }
+
+  private arreterReconnexion(): void {
+    if (this.minuteurReconnexion) { clearTimeout(this.minuteurReconnexion); this.minuteurReconnexion = null; }
+    this.tentativesReconnexion = 0;
+    this.enReconnexion = false;
+  }
+
   private signalerConnexionPerdue(): void {
     this.jitsiPret.set(false);
     this.microActif.set(false);
@@ -484,22 +603,12 @@ export class CallService {
     const estMoi = !!chunk.participant?.id && chunk.participant.id === this.idLocal;
     const source = String(chunk.language ?? '').split(/[-_]/)[0].toLowerCase();
 
-    // Écoute vocale : seules les phrases finales des AUTRES sont traduites puis lues,
-    // dans la langue d'écoute choisie (indépendante de la langue des sous-titres).
-    if (estFinal && !estMoi && this.lectureVocaleActive()) {
-      const langueVoix = this.langueEcoute();
-      // La langue annoncée par le transcriber n'est pas fiable (elle peut refléter son réglage
-      // et non la langue réellement parlée) : on laisse le serveur de traduction en juger.
-      this.etatVoix.set(`Phrase reçue de ${nom}, traduction…`);
-      this.translationService.translate(texte, langueVoix).subscribe(traduit => {
-        if (!this.lectureVocaleActive() || this.langueEcoute() !== langueVoix) return;
-        // Texte inchangé : déjà dans la langue d'écoute (ou traduction indisponible), rien à lire.
-        if (traduit.trim() === texte) {
-          this.etatVoix.set(`Phrase de ${nom} déjà dans votre langue d'écoute (ou traduction indisponible) : non lue.`);
-          return;
-        }
-        this.lireAVoixHaute(traduit, langueVoix);
-      });
+    // Écoute vocale : seules les phrases finales des AUTRES sont traduites puis lues, dans la
+    // langue d'écoute choisie par ce participant, quelle que soit la langue de l'orateur.
+    if (estFinal && !estMoi && this.lectureVocaleActive() && !this.phrasesVues.has(id)) {
+      this.phrasesVues.add(id);
+      if (this.phrasesVues.size > 200) this.phrasesVues.delete(this.phrasesVues.values().next().value as string);
+      this.mettreEnFileLecture(texte, nom);
     }
 
     if (!this.sousTitresActifs()) return;
@@ -555,52 +664,88 @@ export class CallService {
     if (typeof speechSynthesis !== 'undefined') speechSynthesis.speak(new SpeechSynthesisUtterance(''));
   }
 
-  private lireAVoixHaute(texte: string, codeLangue: string): void {
-    if (!this.lectureVocaleActive() || !texte.trim()) return;
-    // File d'attente bornée : en cas de retard, on sacrifie les phrases les plus anciennes.
+  /**
+   * Ajoute une phrase à la file d'écoute. La traduction et la synthèse démarrent tout de suite
+   * (en parallèle des phrases précédentes) mais la lecture respecte l'ordre d'arrivée, même si
+   * deux orateurs se suivent de près. En cas de retard, les phrases les plus anciennes sautent.
+   */
+  private mettreEnFileLecture(texte: string, nom: string): void {
+    const langueVoix = this.langueEcoute();
     while (this.fileLecture.length >= MAX_PHRASES_LUES_EN_ATTENTE) this.fileLecture.shift();
-    // La synthèse démarre dès l'arrivée de la phrase (pendant que la précédente est lue).
-    this.etatVoix.set('Synthèse de la voix…');
-    const audio = firstValueFrom(this.ttsService.synthesize(texte, codeLangue)).catch(err => {
-      this.signalerEchecVoix(err?.status);
-      return null;
-    });
-    this.fileLecture.push({ texte, codeLangue, audio });
+    this.etatVoix.set(`Phrase reçue de ${nom}, traduction…`);
+    this.fileLecture.push({ prete: this.preparerPhrase(texte, nom, langueVoix) });
     this.lireSuivante();
+  }
+
+  /** Traduit la phrase dans la langue d'écoute puis synthétise la voix (par morceaux si elle est longue). */
+  private async preparerPhrase(texte: string, nom: string, langueVoix: string): Promise<PhrasePreparee | null> {
+    try {
+      const traduit = await firstValueFrom(this.translationService.translate(texte, langueVoix));
+      if (!this.lectureVocaleActive() || this.langueEcoute() !== langueVoix) return null;
+      // Texte inchangé : déjà dans la langue d'écoute (ou traduction indisponible), rien à lire.
+      if (!traduit.trim() || traduit.trim() === texte) {
+        this.etatVoix.set(`Phrase de ${nom} déjà dans votre langue d'écoute (ou traduction indisponible) : non lue.`);
+        return null;
+      }
+      this.etatVoix.set('Synthèse de la voix…');
+      const segments = await Promise.all(decouperPourVoix(traduit).map(async morceau => ({
+        texte: morceau,
+        url: await firstValueFrom(this.ttsService.synthesize(morceau, langueVoix)).catch(err => {
+          this.signalerEchecVoix(err?.status);
+          return null;
+        })
+      })));
+      return { codeLangue: langueVoix, segments };
+    } catch {
+      return null;
+    }
   }
 
   private async lireSuivante(): Promise<void> {
     if (this.lectureEnCours) return;
-    const phrase = this.fileLecture.shift();
-    if (!phrase) return;
+    const entree = this.fileLecture.shift();
+    if (!entree) return;
     this.lectureEnCours = true;
     const generation = this.generationLecture;
-    let terminee = false;
-    const finie = () => {
-      if (terminee || generation !== this.generationLecture) return; // déjà passée, ou lecture arrêtée
-      terminee = true;
-      this.lectureEnCours = false;
-      this.lireSuivante();
-    };
-
-    const url = await phrase.audio;
+    try {
+      const phrase = await entree.prete;
+      if (phrase) {
+        for (const segment of phrase.segments) {
+          if (generation !== this.generationLecture) return; // lecture arrêtée ou langue changée
+          await this.jouerSegment(segment, phrase.codeLangue);
+        }
+      }
+    } catch { /* on passe à la phrase suivante */ }
     if (generation !== this.generationLecture) return;
-    if (url) {
-      this.lecteur.src = url;
-      this.lecteur.onended = finie;
-      this.etatVoix.set('Lecture (voix Google)');
-      let secours = false;
-      const basculer = () => { if (!secours) { secours = true; this.lireAvecVoixNavigateur(phrase, finie); } };
+    this.lectureEnCours = false;
+    this.lireSuivante();
+  }
+
+  /** Joue un morceau (voix Google, sinon voix du navigateur) ; se termine toujours, même en cas d'échec. */
+  private jouerSegment(segment: { texte: string; url: string | null }, codeLangue: string): Promise<void> {
+    return new Promise<void>(resolve => {
+      let fini = false;
+      const finir = () => { if (fini) return; fini = true; clearTimeout(garde); resolve(); };
+      const garde = setTimeout(finir, DELAI_MAX_LECTURE_MS);
+      const voixNavigateur = () => this.lireAvecVoixNavigateur({ texte: segment.texte, codeLangue }, finir);
+
+      if (!segment.url) {
+        // Google indisponible (clé absente, quota, réseau) : voix intégrée au navigateur.
+        this.etatVoix.set('Voix Google indisponible : voix du navigateur');
+        voixNavigateur();
+        return;
+      }
+      let basculee = false;
+      const basculer = () => { if (!basculee) { basculee = true; voixNavigateur(); } };
+      this.lecteur.src = segment.url;
+      this.lecteur.onended = finir;
       this.lecteur.onerror = basculer;
+      this.etatVoix.set('Lecture (voix Google)');
       this.lecteur.play().catch(err => {
         if (err?.name === 'NotAllowedError') this.signalerEchecVoix('son-bloque');
         basculer();
       });
-    } else {
-      // Google indisponible (clé absente, quota, réseau) : voix intégrée au navigateur.
-      this.etatVoix.set('Voix Google indisponible : voix du navigateur');
-      this.lireAvecVoixNavigateur(phrase, finie);
-    }
+    });
   }
 
   /** Rend l'échec visible (sinon la voix est simplement muette) et rappelle la cause probable. */
